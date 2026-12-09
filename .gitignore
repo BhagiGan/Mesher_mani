@@ -1,0 +1,10 @@
+# Build & IDE artifacts
+build/
+out/
+vcpkg_installed/
+.vs/
+*.user
+CMakeUserPresets.json
+
+# Embedded vcpkg clone (if kept inside repo folder)
+vcpkg/

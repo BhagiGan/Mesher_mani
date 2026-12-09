@@ -1,0 +1,12 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "nstl-mesher-spike",
+  "version": "0.1.0",
+  "dependencies": [
+    "eigen3",
+    "opencascade",
+    "cgns",
+    "gtest",
+    { "name": "netgen", "features": ["occ", "cgns"] }
+  ]
+}

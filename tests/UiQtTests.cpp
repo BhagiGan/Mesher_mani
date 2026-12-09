@@ -1,0 +1,259 @@
+#include <QtTest/QtTest>
+
+#include "core/MeshingPipeline.h"
+#include "core/ModelBrowserModel.h"
+#include "core/ShipBoundaryAssigner.h"
+#include "core/SimulationTimelineController.h"
+#include "core/SolverProfile.h"
+#include "mainwindow.h"
+
+#include <BRepPrimAPI_MakeBox.hxx>
+#include <STEPControl_Writer.hxx>
+
+#include <QDir>
+#include <QTemporaryDir>
+#include "ui/BoundaryConditionDialog.h"
+#include "ui/GlobalSearchBar.h"
+#include "ui/MeshSettingsDialog.h"
+#include "ui/RibbonBar.h"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QSignalSpy>
+#include <QSpinBox>
+#include <QTableWidget>
+
+class UiQtTests : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void ribbonBarEmitsExpectedToolSignals();
+    void globalSearchBarActivatesFilteredEntry();
+    void timelineControllerUpdatesStepsAndSignals();
+    void modelBrowserLazyLoadsAndUpdatesSolverCards();
+    void meshSettingsDialogCalculatesYPlusAndPersistsConfig();
+    void boundaryConditionDialogAutoClassifiesShipCfd();
+    void mainWindowConstructsAndSwitchesSolverProfiles();
+    void cadImportPreviewAndScaledStepMeshingSucceed();
+};
+
+void UiQtTests::ribbonBarEmitsExpectedToolSignals()
+{
+    RibbonBar ribbon;
+    QSignalSpy toolSpy(&ribbon, &RibbonBar::toolTriggered);
+    QSignalSpy tabSpy(&ribbon, &RibbonBar::tabChanged);
+
+    const QStringList tools = ribbon.searchableTools();
+    QVERIFY(tools.contains(QStringLiteral("Model > Tags > Boundary Groups")));
+    QVERIFY(tools.contains(QStringLiteral("Assembly > Home > Import Mesh")));
+    QVERIFY(tools.contains(QStringLiteral("3D > Refine > Local Size")));
+
+    ribbon.activateToolByName(QStringLiteral("Model > Tags > Boundary Groups"));
+    QCOMPARE(toolSpy.count(), 1);
+    const QList<QVariant> args = toolSpy.takeFirst();
+    QCOMPARE(args.at(0).toString(), QStringLiteral("Model"));
+    QCOMPARE(args.at(1).toString(), QStringLiteral("Tags"));
+    QCOMPARE(args.at(2).toString(), QStringLiteral("Boundary Groups"));
+    QVERIFY(tabSpy.count() >= 1);
+}
+
+void UiQtTests::globalSearchBarActivatesFilteredEntry()
+{
+    GlobalSearchBar bar;
+    bar.setSearchItems({
+        QStringLiteral("Model > Tags > Boundary Groups"),
+        QStringLiteral("3D > Refine > Local Size")
+    });
+
+    auto* edit = bar.findChild<QLineEdit*>();
+    QVERIFY(edit != nullptr);
+
+    QSignalSpy activatedSpy(&bar, &GlobalSearchBar::itemActivated);
+    QTest::keyClicks(edit, QStringLiteral("Model > Tags > Boundary Groups"));
+    QTest::keyClick(edit, Qt::Key_Return);
+
+    QCOMPARE(activatedSpy.count(), 1);
+    QCOMPARE(activatedSpy.takeFirst().at(0).toString(), QStringLiteral("Model > Tags > Boundary Groups"));
+}
+
+void UiQtTests::timelineControllerUpdatesStepsAndSignals()
+{
+    SimulationTimelineController ctrl;
+    QCOMPARE(ctrl.currentStep(), 15);
+    QCOMPARE(ctrl.totalSteps(), 50);
+    QVERIFY(qAbs(ctrl.normalizedTime() - 0.3) < 1e-6);
+
+    QSignalSpy frameSpy(&ctrl, &SimulationTimelineController::frameChanged);
+    QSignalSpy playSpy(&ctrl, &SimulationTimelineController::playbackStateChanged);
+
+    ctrl.stepForward();
+    QCOMPARE(ctrl.currentStep(), 16);
+    QCOMPARE(frameSpy.count(), 1);
+
+    ctrl.setStep(50);
+    QCOMPARE(ctrl.currentStep(), 50);
+    QVERIFY(qAbs(ctrl.normalizedTime() - 1.0) < 1e-6);
+
+    ctrl.play();
+    QVERIFY(ctrl.isPlaying());
+    ctrl.pause();
+    QVERIFY(!ctrl.isPlaying());
+    QCOMPARE(playSpy.count(), 2);
+}
+
+void UiQtTests::modelBrowserLazyLoadsAndUpdatesSolverCards()
+{
+    const auto profiles = SolverProfileRegistry::createDefaultProfiles();
+    QCOMPARE(profiles.size(), size_t(4));
+
+    ModelBrowserModel model(ModelBrowserModel::Mode::Model);
+    const auto& su2 = profiles[1]->info();
+    model.updateSolverProfileCards(su2.displayName, su2.materialCards, su2.boundaryConditions);
+    model.updateMeshStats(5000, 12000, {QStringLiteral("BC #1: ShipHull (BCWall)")});
+
+    const QStringList searchable = model.searchableEntries();
+    QVERIFY(!searchable.isEmpty());
+
+    // Verify lazy loading (fetchMore) on root/category items does not crash
+    const int topRows = model.rowCount();
+    QVERIFY(topRows > 0);
+    for (int r = 0; r < topRows; ++r) {
+        const QModelIndex idx = model.index(r, 0);
+        if (model.canFetchMore(idx))
+            model.fetchMore(idx);
+    }
+}
+
+void UiQtTests::meshSettingsDialogCalculatesYPlusAndPersistsConfig()
+{
+    UserMeshConfig init;
+    init.netgen.overrideSizeBounds = false;
+    init.netgen.maxh = 20.0;
+    init.beamTargetLengthMm = 15.0;
+    init.targetYPlus = 1.0;
+
+    MeshSettingsDialog dlg(init);
+    const auto checkBoxes = dlg.findChildren<QCheckBox*>();
+    QVERIFY(!checkBoxes.isEmpty());
+    checkBoxes.first()->setChecked(true);
+
+    const auto spins = dlg.findChildren<QDoubleSpinBox*>();
+    QVERIFY(spins.size() >= 2);
+    spins[1]->setValue(42.5); // maxh
+
+    const UserMeshConfig out = dlg.config();
+    QVERIFY(out.netgen.overrideSizeBounds);
+    QCOMPARE(out.netgen.maxh, 42.5);
+    QCOMPARE(out.beamTargetLengthMm, 15.0);
+}
+
+void UiQtTests::boundaryConditionDialogAutoClassifiesShipCfd()
+{
+    MeshSceneSnapshot scene;
+    scene.sourceLabel = "ship_domain_test";
+    scene.points = {
+        {0.0, 0.0, 0.0}, {10.0, 0.0, 0.0}, {10.0, 4.0, 0.0}, {0.0, 4.0, 0.0},
+        {0.0, 0.0, 4.0}, {10.0, 0.0, 4.0}, {10.0, 4.0, 4.0}, {0.0, 4.0, 4.0},
+        {3.0, 1.0, 1.5}, {6.0, 1.8, 1.0}, {4.0, 1.2, 2.5}
+    };
+    scene.surfaceTriangles = {
+        {0, 3, 7}, {0, 7, 4},
+        {1, 5, 6}, {1, 6, 2},
+        {8, 9, 10}
+    };
+    scene.surfaceQuads = {
+        {0, 1, 5, 4},
+        {0, 1, 2, 3},
+        {4, 5, 6, 7}
+    };
+
+    BoundaryConditionDialog dlg(scene);
+    auto* table = dlg.findChild<QTableWidget*>();
+    QVERIFY(table != nullptr);
+
+    const auto buttons = dlg.findChildren<QPushButton*>();
+    QPushButton* autoBtn = nullptr;
+    for (auto* b : buttons) {
+        if (b->text().contains(QStringLiteral("Auto-Classify Ship CFD"))) {
+            autoBtn = b;
+            break;
+        }
+    }
+    QVERIFY(autoBtn != nullptr);
+    QTest::mouseClick(autoBtn, Qt::LeftButton);
+
+    QVERIFY(dlg.groups().size() >= 4);
+    QCOMPARE(table->rowCount(), static_cast<int>(dlg.groups().size()));
+
+    auto* solCheck = dlg.findChild<QCheckBox*>();
+    QVERIFY(solCheck != nullptr);
+    QVERIFY(!dlg.includeSampleFlowSolutions());
+    QTest::mouseClick(solCheck, Qt::LeftButton);
+    QVERIFY(dlg.includeSampleFlowSolutions());
+}
+
+void UiQtTests::mainWindowConstructsAndSwitchesSolverProfiles()
+{
+    MainWindow win;
+    win.resize(1280, 720);
+
+    auto* badge = win.findChild<QLabel*>(QStringLiteral("BadgeLabel"));
+    QVERIFY(badge != nullptr);
+
+    const auto combos = win.findChildren<QComboBox*>();
+    QComboBox* solverCombo = nullptr;
+    for (auto* cb : combos) {
+        if (cb->findText(QStringLiteral("OptiStruct")) >= 0) {
+            solverCombo = cb;
+            break;
+        }
+    }
+    QVERIFY(solverCombo != nullptr);
+    QCOMPARE(solverCombo->count(), 4);
+
+    solverCombo->setCurrentIndex(1); // SU2
+    QVERIFY(badge->text().contains(QStringLiteral(".su2")));
+    QVERIFY(win.windowTitle().contains(QStringLiteral("SU2")));
+
+    solverCombo->setCurrentIndex(0); // OptiStruct
+    QVERIFY(badge->text().contains(QStringLiteral(".fem")));
+}
+
+void UiQtTests::cadImportPreviewAndScaledStepMeshingSucceed()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+
+    const QString stepPath = QDir(tmpDir.path()).filePath(QStringLiteral("micro_hull.step"));
+    TopoDS_Shape smallBox = BRepPrimAPI_MakeBox(0.08, 0.03, 0.02).Shape();
+    STEPControl_Writer writer;
+    QCOMPARE(writer.Transfer(smallBox, STEPControl_AsIs), IFSelect_RetDone);
+    QCOMPARE(writer.Write(stepPath.toStdString().c_str()), IFSelect_RetDone);
+
+    MeshSceneSnapshot preview;
+    std::string err;
+    QVERIFY2(MeshingPipeline::importCadPreview(stepPath.toStdString(), preview, &err), err.c_str());
+    QVERIFY(!preview.points.empty());
+    QVERIFY(!preview.surfaceTriangles.empty());
+    QCOMPARE(preview.faceLabels.size(), size_t(6));
+    QVERIFY(preview.topology.watertight);
+
+    NetgenMeshSettings defaults;
+    MeshSceneSnapshot shellScene;
+    QVERIFY2(MeshingPipeline::runCadTo2dShellMesh(stepPath.toStdString(), false, defaults, shellScene, &err), err.c_str());
+    QVERIFY(shellScene.is2DShellMesh);
+    QVERIFY(!shellScene.surfaceTriangles.empty());
+
+    MeshSceneSnapshot volScene;
+    QVERIFY2(MeshingPipeline::runCadToNetgen(stepPath.toStdString(), defaults, volScene, &err), err.c_str());
+    QVERIFY(!volScene.tets.empty());
+    QCOMPARE(volScene.qualityReport.invertedCount, 0);
+}
+
+QTEST_MAIN(UiQtTests)
+#include "UiQtTests.moc"
