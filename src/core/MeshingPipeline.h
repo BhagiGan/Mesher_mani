@@ -164,6 +164,12 @@ public:
         MeshSceneSnapshot& outScene,
         std::string* errMsg = nullptr);
 
+    static std::vector<CgnsBoundaryPatch> classifyBoundaryPatches(
+        const std::vector<Eigen::Vector3d>& points,
+        const std::vector<std::array<int, 3>>& triangles,
+        const std::vector<int>& faceIds,
+        bool ductDomain = true);
+
     static bool exportCgns(
         const MeshSceneSnapshot& scene,
         const std::string& cgnsPath,

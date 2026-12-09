@@ -4,6 +4,7 @@
 #include "core/MeshExporter.h"
 #include "core/MeshImporter.h"
 #include "core/MmgRemesher.h"
+#include "core/ShipBoundaryAssigner.h"
 #include "core/StructuredTfiMesher.h"
 
 #include <BRepAdaptor_Curve.hxx>
@@ -96,41 +97,134 @@ bool isBinaryStlFile(const std::filesystem::path& path)
     return fileSize == expectedBinarySize;
 }
 
-std::vector<CgnsBoundaryPatch> buildPatchesFromTriangles(
+std::vector<CgnsBoundaryPatch> buildPatchesGeometric(
+    const std::vector<Eigen::Vector3d>& points,
     const std::vector<std::array<int, 3>>& triangles,
-    const std::vector<int>& faceIds)
+    const std::vector<int>& faceIds,
+    bool ductDomain)
 {
-    std::vector<CgnsBoundaryPatch> patches;
-    if (triangles.empty())
-        return patches;
+    if (triangles.empty() || points.empty())
+        return {};
 
-    int maxFace = 1;
-    for (int f : faceIds)
-        maxFace = std::max(maxFace, f);
-
-    if (maxFace >= 3 && faceIds.size() == triangles.size()) {
-        CgnsBoundaryPatch inlet{"inlet", CgnsBcKind::Inflow, {}, {}};
-        CgnsBoundaryPatch outlet{"outlet", CgnsBcKind::Outflow, {}, {}};
-        CgnsBoundaryPatch wall{"duct_wall", CgnsBcKind::Wall, {}, {}};
-        for (size_t i = 0; i < triangles.size(); ++i) {
-            if (faceIds[i] == 1)
-                inlet.triangles.push_back(triangles[i]);
-            else if (faceIds[i] == 2)
-                outlet.triangles.push_back(triangles[i]);
-            else
-                wall.triangles.push_back(triangles[i]);
-        }
-        if (!inlet.triangles.empty())
-            patches.push_back(std::move(inlet));
-        if (!outlet.triangles.empty())
-            patches.push_back(std::move(outlet));
-        if (!wall.triangles.empty())
-            patches.push_back(std::move(wall));
-    } else {
-        patches.push_back({"outer_surface", CgnsBcKind::Wall, triangles, {}});
+    if (!ductDomain) {
+        const auto groups = ShipBoundaryAssigner::assignShipCfdBoundaries(
+            points, triangles, faceIds, {}, {});
+        return ShipBoundaryAssigner::toCgnsPatches(triangles, {}, groups);
     }
 
-    return patches;
+    // Extract unique surface vertices so interior volume vertices do not bias surface PCA
+    std::vector<char> usedVert(points.size(), 0);
+    std::vector<Eigen::Vector3d> surfPts;
+    surfPts.reserve(triangles.size());
+    for (const auto& t : triangles) {
+        for (int idx : t) {
+            if (idx >= 0 && static_cast<size_t>(idx) < points.size() && !usedVert[static_cast<size_t>(idx)]) {
+                usedVert[static_cast<size_t>(idx)] = 1;
+                surfPts.push_back(points[static_cast<size_t>(idx)]);
+            }
+        }
+    }
+    if (surfPts.size() < 3) {
+        const auto groups = ShipBoundaryAssigner::assignSingleShipWall(triangles.size(), 0);
+        return ShipBoundaryAssigner::toCgnsPatches(triangles, {}, groups);
+    }
+
+    Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+    for (const auto& p : surfPts)
+        mean += p;
+    mean /= static_cast<double>(surfPts.size());
+
+    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+    for (const auto& p : surfPts) {
+        const Eigen::Vector3d d = p - mean;
+        cov += d * d.transpose();
+    }
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov);
+    Eigen::Vector3d axis = eig.eigenvectors().col(2).normalized();
+
+    // Canonical axis sign: largest-magnitude world component positive (yields +X for X-aligned ducts)
+    int domComp = 0;
+    for (int k = 1; k < 3; ++k) {
+        if (std::abs(axis[k]) > std::abs(axis[domComp]))
+            domComp = k;
+    }
+    if (axis[domComp] < 0.0)
+        axis = -axis;
+
+    double sMin = std::numeric_limits<double>::max();
+    double sMax = std::numeric_limits<double>::lowest();
+    for (const auto& p : surfPts) {
+        const double s = (p - mean).dot(axis);
+        sMin = std::min(sMin, s);
+        sMax = std::max(sMax, s);
+    }
+    const double spanAxis = std::max(1e-6, sMax - sMin);
+    const double tol = std::max(1e-4, spanAxis * 0.015);
+
+    // Tapered duct orientation check: larger end cap = inlet, smaller = outlet
+    double rMinSum = 0.0, rMaxSum = 0.0;
+    int rMinCnt = 0, rMaxCnt = 0;
+    std::vector<Eigen::Vector3d> centroids(triangles.size(), Eigen::Vector3d::Zero());
+    std::vector<Eigen::Vector3d> normals(triangles.size(), Eigen::Vector3d::UnitZ());
+    for (size_t i = 0; i < triangles.size(); ++i) {
+        const auto& t = triangles[i];
+        const Eigen::Vector3d& p0 = points[static_cast<size_t>(t[0])];
+        const Eigen::Vector3d& p1 = points[static_cast<size_t>(t[1])];
+        const Eigen::Vector3d& p2 = points[static_cast<size_t>(t[2])];
+        centroids[i] = (p0 + p1 + p2) / 3.0;
+        Eigen::Vector3d n = (p1 - p0).cross(p2 - p0);
+        const double len = n.norm();
+        if (len > 1e-12)
+            normals[i] = n / len;
+        if (std::abs(normals[i].dot(axis)) > 0.90) {
+            const Eigen::Vector3d rel = centroids[i] - mean;
+            const double s = rel.dot(axis);
+            const double rPerp = (rel - s * axis).norm();
+            if (s <= sMin + tol) {
+                rMinSum += rPerp;
+                ++rMinCnt;
+            } else if (s >= sMax - tol) {
+                rMaxSum += rPerp;
+                ++rMaxCnt;
+            }
+        }
+    }
+    if (rMinCnt > 0 && rMaxCnt > 0) {
+        const double avgRMin = rMinSum / rMinCnt;
+        const double avgRMax = rMaxSum / rMaxCnt;
+        if (avgRMax - avgRMin > spanAxis * 1e-3) {
+            axis = -axis;
+            std::swap(sMin, sMax);
+            sMin = -sMin;
+            sMax = -sMax;
+        }
+    }
+
+    ShipBoundaryGroup inlet{"inlet", CgnsBcKind::Inflow, {}, {}};
+    ShipBoundaryGroup outlet{"outlet", CgnsBcKind::Outflow, {}, {}};
+    ShipBoundaryGroup wall{"duct_wall", CgnsBcKind::Wall, {}, {}};
+
+    for (size_t i = 0; i < triangles.size(); ++i) {
+        const double s = (centroids[i] - mean).dot(axis);
+        const bool aligned = std::abs(normals[i].dot(axis)) > 0.90;
+        if (aligned && s <= sMin + tol)
+            inlet.triIndices.push_back(static_cast<int>(i));
+        else if (aligned && s >= sMax - tol)
+            outlet.triIndices.push_back(static_cast<int>(i));
+        else
+            wall.triIndices.push_back(static_cast<int>(i));
+    }
+
+    if (inlet.triIndices.empty() || outlet.triIndices.empty() || wall.triIndices.empty()) {
+        const auto groups = ShipBoundaryAssigner::assignShipCfdBoundaries(
+            points, triangles, faceIds, {}, {});
+        return ShipBoundaryAssigner::toCgnsPatches(triangles, {}, groups);
+    }
+
+    const std::vector<ShipBoundaryGroup> ductGroups = {
+        std::move(inlet), std::move(outlet), std::move(wall)
+    };
+    return ShipBoundaryAssigner::toCgnsPatches(triangles, {}, ductGroups);
 }
 
 void classifyPointsToOccFaces(
@@ -471,7 +565,7 @@ bool tessellateOccShapeToScene(
         outScene.patches,
         weldTol);
 
-    outScene.patches = buildPatchesFromTriangles(outScene.surfaceTriangles, outScene.surfaceFaceIds);
+    outScene.patches = buildPatchesGeometric(outScene.points, outScene.surfaceTriangles, outScene.surfaceFaceIds, true);
     outScene.quality2D = Mesh1D2DQuality::evaluate2D(
         outScene.points, outScene.surfaceTriangles, outScene.surfaceQuads);
     populateSceneDiagnostics(outScene);
@@ -622,7 +716,7 @@ TopoDS_Shape healOccShapeForMeshing(const TopoDS_Shape& inputShape, double toler
 void finalizeNetgenSceneSummary(bool generateVolume, MeshSceneSnapshot& outScene)
 {
     if (generateVolume) {
-        outScene.patches = buildPatchesFromTriangles(outScene.surfaceTriangles, outScene.surfaceFaceIds);
+        outScene.patches = buildPatchesGeometric(outScene.points, outScene.surfaceTriangles, outScene.surfaceFaceIds, true);
         outScene.qualityReport = MeshQualityAnalyzer::evaluateMesh(outScene.points, outScene.tets);
 
         std::ostringstream oss;
@@ -829,7 +923,7 @@ bool MeshingPipeline::importCadPreview(
         outScene.faceLabels = imported.groupLabels.empty()
             ? std::vector<std::string>{"Tag #1: STL_Surface"}
             : std::move(imported.groupLabels);
-        outScene.patches = buildPatchesFromTriangles(outScene.surfaceTriangles, outScene.surfaceFaceIds);
+        outScene.patches = buildPatchesGeometric(outScene.points, outScene.surfaceTriangles, outScene.surfaceFaceIds, true);
         outScene.quality2D = Mesh1D2DQuality::evaluate2D(
             outScene.points, outScene.surfaceTriangles, outScene.surfaceQuads);
         populateSceneDiagnostics(outScene);
@@ -1104,7 +1198,7 @@ bool MeshingPipeline::runMmgAdaptationWithTarget(
     outScene.tets = std::move(mmgOut.tets);
     outScene.surfaceTriangles = std::move(mmgOut.triangles);
     outScene.surfaceFaceIds = std::move(mmgOut.triangleRefs);
-    outScene.patches = buildPatchesFromTriangles(outScene.surfaceTriangles, outScene.surfaceFaceIds);
+    outScene.patches = buildPatchesGeometric(outScene.points, outScene.surfaceTriangles, outScene.surfaceFaceIds, true);
     outScene.qualityReport = MeshQualityAnalyzer::evaluateMesh(outScene.points, outScene.tets);
     populateSceneDiagnostics(outScene);
 
@@ -1383,6 +1477,15 @@ bool MeshingPipeline::runStructuredTfiCht(
     outScene.summaryText = oss.str();
     populateSceneDiagnostics(outScene);
     return true;
+}
+
+std::vector<CgnsBoundaryPatch> MeshingPipeline::classifyBoundaryPatches(
+    const std::vector<Eigen::Vector3d>& points,
+    const std::vector<std::array<int, 3>>& triangles,
+    const std::vector<int>& faceIds,
+    bool ductDomain)
+{
+    return buildPatchesGeometric(points, triangles, faceIds, ductDomain);
 }
 
 bool MeshingPipeline::exportCgns(

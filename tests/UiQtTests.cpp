@@ -40,6 +40,7 @@ private slots:
     void boundaryConditionDialogAutoClassifiesShipCfd();
     void mainWindowConstructsAndSwitchesSolverProfiles();
     void cadImportPreviewAndScaledStepMeshingSucceed();
+    void d1DuctBoundaryPatchesInvariantToFaceOrderRotationTranslation();
 };
 
 void UiQtTests::ribbonBarEmitsExpectedToolSignals()
@@ -253,6 +254,59 @@ void UiQtTests::cadImportPreviewAndScaledStepMeshingSucceed()
     QVERIFY2(MeshingPipeline::runCadToNetgen(stepPath.toStdString(), defaults, volScene, &err), err.c_str());
     QVERIFY(!volScene.tets.empty());
     QCOMPARE(volScene.qualityReport.invertedCount, 0);
+}
+
+void UiQtTests::d1DuctBoundaryPatchesInvariantToFaceOrderRotationTranslation()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+    const QString ductStep = QDir(tmpDir.path()).filePath(QStringLiteral("mesher_mani_duct.step"));
+    std::string err;
+    QVERIFY2(MeshingPipeline::createDefaultDuctStep(ductStep.toStdString(), &err), err.c_str());
+
+    MeshSceneSnapshot baseScene;
+    QVERIFY2(MeshingPipeline::runCadToNetgen(ductStep.toStdString(), NetgenMeshSettings{}, baseScene, &err), err.c_str());
+    QCOMPARE(baseScene.patches.size(), size_t(3));
+
+    auto patchTrisByName = [](const std::vector<CgnsBoundaryPatch>& patches, const std::string& name) {
+        std::vector<std::array<int, 3>> out;
+        for (const auto& p : patches) {
+            if (p.name == name) {
+                out = p.triangles;
+                std::sort(out.begin(), out.end());
+                break;
+            }
+        }
+        return out;
+    };
+
+    const auto baseInlet = patchTrisByName(baseScene.patches, "inlet");
+    const auto baseOutlet = patchTrisByName(baseScene.patches, "outlet");
+    const auto baseWall = patchTrisByName(baseScene.patches, "duct_wall");
+    QVERIFY(!baseInlet.empty());
+    QVERIFY(!baseOutlet.empty());
+    QVERIFY(!baseWall.empty());
+
+    // Permute arbitrary OCC faceIds + rotate 35 deg + translate (45, -30, 18)
+    std::vector<int> permutedIds(baseScene.surfaceFaceIds.size(), 1);
+    for (size_t i = 0; i < baseScene.surfaceFaceIds.size(); ++i) {
+        const int f = baseScene.surfaceFaceIds[i];
+        permutedIds[i] = (f == 1) ? 5 : (f == 2 ? 1 : (f == 3 ? 2 : f));
+    }
+
+    const Eigen::AngleAxisd rot(0.61, Eigen::Vector3d(0.2, 0.3, 0.93).normalized());
+    const Eigen::Vector3d shift(45.0, -30.0, 18.0);
+    std::vector<Eigen::Vector3d> xformedPts = baseScene.points;
+    for (auto& p : xformedPts)
+        p = rot * p + shift;
+
+    const auto permutedPatches = MeshingPipeline::classifyBoundaryPatches(
+        xformedPts, baseScene.surfaceTriangles, permutedIds, true);
+
+    QCOMPARE(permutedPatches.size(), size_t(3));
+    QCOMPARE(patchTrisByName(permutedPatches, "inlet"), baseInlet);
+    QCOMPARE(patchTrisByName(permutedPatches, "outlet"), baseOutlet);
+    QCOMPARE(patchTrisByName(permutedPatches, "duct_wall"), baseWall);
 }
 
 QTEST_MAIN(UiQtTests)
