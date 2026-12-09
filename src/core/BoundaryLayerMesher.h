@@ -10,6 +10,8 @@ struct BoundaryLayerParams
     double growthRatio = 1.2;
     int numLayers = 5;
     double gapSafetyFactor = 0.35;  // Clamp local BL stack height to avoid thin-gap collision
+    double minFirstLayerHeight = 0.02;
+    double maxFirstLayerHeight = 5.0;
 };
 
 struct BoundaryLayerResult
@@ -18,6 +20,7 @@ struct BoundaryLayerResult
     std::vector<std::array<int, 6>> prisms;       // PENTA_6: {b0, b1, b2, t0, t1, t2}
     std::vector<std::array<int, 3>> baseTriangles; // Compacted wall triangles matching points
     std::vector<std::array<int, 3>> capTriangles;  // Top interface triangles after last layer
+    std::vector<int> wallLocalToGlobal;            // Local base vertex index -> input surfacePoints index
     int collapsedOrClampedVertices = 0;
     int invertedPrisms = 0;
 };

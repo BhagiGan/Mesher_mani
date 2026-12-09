@@ -188,6 +188,40 @@ TEST(MeshQualityTests, PrismExtrusionProducesPositiveVolumePenta6AndClampsThinGa
     EXPECT_GT(bl.collapsedOrClampedVertices, 0);
 }
 
+TEST(MeshQualityTests, D2StaggeredCloseParallelWallsStopBeforeMidGap)
+{
+    // Bottom wall has an interior vertex at (10,10,0); top wall corners are at (0,0,1)..(20,20,1)
+    // Euclidean vertex distance from (10,10,0) to top corners is ~14.18, while normal gap is only 1.0!
+    const std::vector<Eigen::Vector3d> pts = {
+        {0.0, 0.0, 0.0}, {20.0, 0.0, 0.0}, {20.0, 20.0, 0.0}, {0.0, 20.0, 0.0}, {10.0, 10.0, 0.0},
+        {0.0, 0.0, 1.0}, {20.0, 0.0, 1.0}, {20.0, 20.0, 1.0}, {0.0, 20.0, 1.0}
+    };
+    const std::vector<std::array<int, 3>> wallTris = {
+        {0, 1, 4}, {1, 2, 4}, {2, 3, 4}, {3, 0, 4},
+        {5, 7, 6}, {5, 8, 7}
+    };
+
+    BoundaryLayerParams params;
+    params.firstLayerHeight = 0.25;
+    params.growthRatio = 1.2;
+    params.numLayers = 5; // Nominal sum ~ 1.86 > 1.0 gap
+    params.gapSafetyFactor = 0.35;
+
+    const BoundaryLayerResult bl = BoundaryLayerMesher::extrudePrismLayers(
+        pts, wallTris, Eigen::Vector3d(10.0, 10.0, 0.5), params);
+
+    ASSERT_EQ(bl.prisms.size(), wallTris.size() * params.numLayers);
+    EXPECT_EQ(bl.invertedPrisms, 0);
+    // The cap triangle from bottom interior vertex (z=0) must remain strictly below mid-gap z=0.5
+    double maxBottomCapZ = -1.0;
+    for (size_t ti = 0; ti < 4; ++ti) {
+        const auto& cap = bl.capTriangles[ti];
+        for (int vi : cap)
+            maxBottomCapZ = std::max(maxBottomCapZ, bl.points[static_cast<size_t>(vi)].z());
+    }
+    EXPECT_LT(maxBottomCapZ, 0.5);
+}
+
 TEST(MeshQualityTests, StructuredTfiGeneratesConformalFluidSolidChtHexa8)
 {
     TfiBlockSpec spec;

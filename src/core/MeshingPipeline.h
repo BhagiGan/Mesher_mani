@@ -42,6 +42,9 @@ struct MeshSceneSnapshot
     int sharedChtNodes = 0;
     int invertedPrismsOrHexes = 0;
     double physicalYPlusHeightMm = 0.0;
+    double requestedYPlus = 0.0;
+    double achievedYPlus = 0.0;
+    bool yPlusClamped = false;
     SurfaceTopologyReport topology;
     MeshBoundsInfo bounds;
     std::vector<double> vertexQualityBadness;
@@ -133,7 +136,9 @@ public:
         int numLayers,
         double growthRatio,
         MeshSceneSnapshot& outScene,
-        std::string* errMsg = nullptr);
+        std::string* errMsg = nullptr,
+        double minFirstLayerHeightMm = 0.02,
+        double maxFirstLayerHeightMm = 5.0);
 
     /// Stitch and auto-heal CAD B-Rep surfaces (.step/.igs/.brep) using OCCT ShapeFix + Sewing.
     static bool healAndSewCad(

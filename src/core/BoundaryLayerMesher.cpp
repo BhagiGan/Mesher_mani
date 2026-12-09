@@ -17,6 +17,32 @@ double signedTetVol(
     return (b - a).dot((c - a).cross(d - a)) / 6.0;
 }
 
+double rayTriangleDistance(
+    const Eigen::Vector3d& origin,
+    const Eigen::Vector3d& dir,
+    const Eigen::Vector3d& v0,
+    const Eigen::Vector3d& v1,
+    const Eigen::Vector3d& v2)
+{
+    const Eigen::Vector3d e1 = v1 - v0;
+    const Eigen::Vector3d e2 = v2 - v0;
+    const Eigen::Vector3d pvec = dir.cross(e2);
+    const double det = e1.dot(pvec);
+    if (std::abs(det) < 1e-12)
+        return std::numeric_limits<double>::max();
+    const double invDet = 1.0 / det;
+    const Eigen::Vector3d tvec = origin - v0;
+    const double u = tvec.dot(pvec) * invDet;
+    if (u < -1e-6 || u > 1.0 + 1e-6)
+        return std::numeric_limits<double>::max();
+    const Eigen::Vector3d qvec = tvec.cross(e1);
+    const double v = dir.dot(qvec) * invDet;
+    if (v < -1e-6 || u + v > 1.0 + 1e-6)
+        return std::numeric_limits<double>::max();
+    const double t = e2.dot(qvec) * invDet;
+    return (t > 1e-9) ? t : std::numeric_limits<double>::max();
+}
+
 } // namespace
 
 double BoundaryLayerMesher::computeFirstLayerHeight(
@@ -115,22 +141,39 @@ BoundaryLayerResult BoundaryLayerMesher::extrudePrismLayers(
         stepH *= params.growthRatio;
     }
 
-    // Thin-gap & sharp-corner safety clamping: check distance to non-adjacent opposing wall vertices
+    // Thin-gap & sharp-corner safety clamping using distance projected along extrusion normal
     std::vector<double> vertexScale(nWallVerts, 1.0);
     for (int i = 0; i < nWallVerts; ++i) {
-        double minOpposingDist = std::numeric_limits<double>::max();
+        const Eigen::Vector3d& pi = result.points[i];
+        const Eigen::Vector3d& ni = vertexNormals[i];
+        double minNormalGap = std::numeric_limits<double>::max();
+
+        // 1. Check ray intersection along extrusion normal against non-incident opposing wall faces
+        for (const auto& base : orientedBaseTris) {
+            if (base[0] == i || base[1] == i || base[2] == i)
+                continue;
+            const double hitT = rayTriangleDistance(
+                pi, ni, result.points[base[0]], result.points[base[1]], result.points[base[2]]);
+            if (hitT < minNormalGap)
+                minNormalGap = hitT;
+        }
+
+        // 2. Check non-adjacent opposing vertices projected onto extrusion normal
         for (int j = 0; j < nWallVerts; ++j) {
             if (i == j || neighbors[i].count(j) > 0)
                 continue;
-            const Eigen::Vector3d diff = result.points[j] - result.points[i];
-            const double proj = diff.dot(vertexNormals[i]);
-            if (proj > 1e-9) {
-                const double dist = diff.norm();
-                minOpposingDist = std::min(minOpposingDist, dist);
-            }
+            const Eigen::Vector3d diff = result.points[j] - pi;
+            const double proj = diff.dot(ni);
+            if (proj <= 1e-9)
+                continue;
+            const double lateral = (diff - proj * ni).norm();
+            const bool opposingNormal = (vertexNormals[j].dot(ni) < -0.25);
+            if (opposingNormal || lateral <= proj * 1.5)
+                minNormalGap = std::min(minNormalGap, proj);
         }
-        if (minOpposingDist < std::numeric_limits<double>::max()) {
-            const double maxAllowed = params.gapSafetyFactor * minOpposingDist;
+
+        if (minNormalGap < std::numeric_limits<double>::max()) {
+            const double maxAllowed = std::min(params.gapSafetyFactor * minNormalGap, 0.45 * minNormalGap);
             if (nominalTotalThickness > maxAllowed) {
                 vertexScale[i] = std::max(0.05, maxAllowed / nominalTotalThickness);
                 ++result.collapsedOrClampedVertices;
@@ -177,6 +220,7 @@ BoundaryLayerResult BoundaryLayerMesher::extrudePrismLayers(
     }
 
     result.baseTriangles = orientedBaseTris;
+    result.wallLocalToGlobal = std::move(localToGlobal);
     for (const auto& base : orientedBaseTris) {
         result.capTriangles.push_back({
             prevLayerIndices[base[0]],

@@ -1230,7 +1230,9 @@ bool MeshingPipeline::runBoundaryLayerPrismsWithSettings(
     int numLayers,
     double growthRatio,
     MeshSceneSnapshot& outScene,
-    std::string* errMsg)
+    std::string* errMsg,
+    double minFirstLayerHeightMm,
+    double maxFirstLayerHeightMm)
 {
     if (inputScene.points.empty() || inputScene.surfaceTriangles.empty()) {
         if (errMsg)
@@ -1238,26 +1240,65 @@ bool MeshingPipeline::runBoundaryLayerPrismsWithSettings(
         return false;
     }
 
+    auto toLowerCopy = [](std::string s) {
+        for (char& ch : s)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return s;
+    };
+
     std::vector<std::array<int, 3>> wallTris;
-    for (size_t i = 0; i < inputScene.surfaceTriangles.size(); ++i) {
-        const int faceId = (i < inputScene.surfaceFaceIds.size()) ? inputScene.surfaceFaceIds[i] : 3;
-        if (faceId > 2 || inputScene.faceLabels.size() <= 2)
-            wallTris.push_back(inputScene.surfaceTriangles[i]);
+    std::vector<CgnsBoundaryPatch> preservedPatches;
+
+    if (!inputScene.patches.empty()) {
+        for (const auto& patch : inputScene.patches) {
+            if (patch.kind == CgnsBcKind::Wall) {
+                wallTris.insert(wallTris.end(), patch.triangles.begin(), patch.triangles.end());
+            } else {
+                preservedPatches.push_back(patch);
+            }
+        }
+    } else if (!inputScene.faceLabels.empty() && inputScene.surfaceFaceIds.size() == inputScene.surfaceTriangles.size()) {
+        std::vector<bool> labelIsWall(inputScene.faceLabels.size(), false);
+        for (size_t li = 0; li < inputScene.faceLabels.size(); ++li) {
+            const std::string low = toLowerCopy(inputScene.faceLabels[li]);
+            if (low.find("wall") != std::string::npos || low.find("hull") != std::string::npos)
+                labelIsWall[li] = true;
+        }
+        for (size_t i = 0; i < inputScene.surfaceTriangles.size(); ++i) {
+            const int fid = inputScene.surfaceFaceIds[i];
+            if (fid >= 1 && static_cast<size_t>(fid) <= labelIsWall.size() && labelIsWall[static_cast<size_t>(fid - 1)])
+                wallTris.push_back(inputScene.surfaceTriangles[i]);
+        }
     }
-    if (wallTris.empty())
-        wallTris = inputScene.surfaceTriangles;
+
+    if (wallTris.empty()) {
+        if (errMsg)
+            *errMsg = "No explicit Wall boundary patch or wall label found; assign a Wall boundary condition before extruding prisms.";
+        return false;
+    }
 
     Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
     for (const auto& p : inputScene.points)
         centroid += p;
     centroid /= static_cast<double>(inputScene.points.size());
 
-    const double y1 = BoundaryLayerMesher::computeFirstLayerHeight(
+    const double y1Meters = BoundaryLayerMesher::computeFirstLayerHeight(
         fluidDensity, flowVelocity, dynamicViscosity, refLength, targetYPlus);
+    const double unclampedHeightMm = y1Meters * 1000.0;
+    const double minLim = std::max(1e-6, minFirstLayerHeightMm);
+    const double maxLim = std::max(minLim, maxFirstLayerHeightMm);
+    const double usedHeightMm = std::clamp(unclampedHeightMm, minLim, maxLim);
+    const bool wasClamped = std::abs(usedHeightMm - unclampedHeightMm) > 1e-12;
+    const double achievedYPlus = (unclampedHeightMm > 1e-18)
+        ? (targetYPlus * (usedHeightMm / unclampedHeightMm))
+        : targetYPlus;
+
     BoundaryLayerParams blParams;
-    blParams.firstLayerHeight = std::max(0.02, std::min(5.0, y1 * 1000.0));
+    blParams.firstLayerHeight = usedHeightMm;
     blParams.growthRatio = std::clamp(growthRatio, 1.05, 1.6);
     blParams.numLayers = std::clamp(numLayers, 1, 20);
+    blParams.minFirstLayerHeight = minLim;
+    blParams.maxFirstLayerHeight = maxLim;
 
     const BoundaryLayerResult bl = BoundaryLayerMesher::extrudePrismLayers(
         inputScene.points, wallTris, centroid, blParams);
@@ -1268,30 +1309,124 @@ bool MeshingPipeline::runBoundaryLayerPrismsWithSettings(
         return false;
     }
 
+    const int origPtCount = static_cast<int>(inputScene.points.size());
+    const int nWallVerts = static_cast<int>(bl.wallLocalToGlobal.size());
+    const int capLocalOffset = nWallVerts * blParams.numLayers;
+
     outScene = MeshSceneSnapshot{};
     outScene.sourceLabel = inputScene.sourceLabel + " [BL Prisms]";
-    outScene.points = bl.points;
-    outScene.prisms = bl.prisms;
-    outScene.invertedPrismsOrHexes = bl.invertedPrisms;
-    outScene.physicalYPlusHeightMm = y1 * 1000.0;
+    outScene.points = inputScene.points;
+    outScene.points.reserve(inputScene.points.size() + (bl.points.size() - static_cast<size_t>(nWallVerts)));
 
-    outScene.surfaceTriangles = bl.baseTriangles;
-    outScene.surfaceFaceIds.assign(bl.baseTriangles.size(), 3);
-    for (const auto& cap : bl.capTriangles) {
-        outScene.surfaceTriangles.push_back(cap);
+    std::vector<int> blLocalToGlobal(bl.points.size(), -1);
+    for (int i = 0; i < nWallVerts; ++i)
+        blLocalToGlobal[static_cast<size_t>(i)] = bl.wallLocalToGlobal[static_cast<size_t>(i)];
+
+    for (size_t k = static_cast<size_t>(nWallVerts); k < bl.points.size(); ++k) {
+        blLocalToGlobal[k] = static_cast<int>(outScene.points.size());
+        outScene.points.push_back(bl.points[k]);
+    }
+
+    std::vector<int> wallGlobalToCapGlobal(origPtCount, -1);
+    for (int i = 0; i < nWallVerts; ++i) {
+        const int gWall = bl.wallLocalToGlobal[static_cast<size_t>(i)];
+        const int gCap = blLocalToGlobal[static_cast<size_t>(capLocalOffset + i)];
+        wallGlobalToCapGlobal[static_cast<size_t>(gWall)] = gCap;
+    }
+
+    outScene.prisms.reserve(bl.prisms.size());
+    for (const auto& p : bl.prisms) {
+        outScene.prisms.push_back({
+            blLocalToGlobal[static_cast<size_t>(p[0])],
+            blLocalToGlobal[static_cast<size_t>(p[1])],
+            blLocalToGlobal[static_cast<size_t>(p[2])],
+            blLocalToGlobal[static_cast<size_t>(p[3])],
+            blLocalToGlobal[static_cast<size_t>(p[4])],
+            blLocalToGlobal[static_cast<size_t>(p[5])]
+        });
+    }
+
+    // Preserve core tetrahedra conformally attached to the prism cap vertices
+    outScene.tets.reserve(inputScene.tets.size());
+    for (const auto& tet : inputScene.tets) {
+        std::array<int, 4> remapped = tet;
+        for (int& v : remapped) {
+            if (v >= 0 && v < origPtCount && wallGlobalToCapGlobal[static_cast<size_t>(v)] >= 0)
+                v = wallGlobalToCapGlobal[static_cast<size_t>(v)];
+        }
+        outScene.tets.push_back(remapped);
+    }
+
+    std::vector<std::array<int, 3>> baseGlobalTris;
+    baseGlobalTris.reserve(bl.baseTriangles.size());
+    for (const auto& tri : bl.baseTriangles) {
+        baseGlobalTris.push_back({
+            blLocalToGlobal[static_cast<size_t>(tri[0])],
+            blLocalToGlobal[static_cast<size_t>(tri[1])],
+            blLocalToGlobal[static_cast<size_t>(tri[2])]
+        });
+    }
+
+    std::vector<std::array<int, 3>> capGlobalTris;
+    capGlobalTris.reserve(bl.capTriangles.size());
+    for (const auto& tri : bl.capTriangles) {
+        capGlobalTris.push_back({
+            blLocalToGlobal[static_cast<size_t>(tri[0])],
+            blLocalToGlobal[static_cast<size_t>(tri[1])],
+            blLocalToGlobal[static_cast<size_t>(tri[2])]
+        });
+    }
+
+    outScene.invertedPrismsOrHexes = bl.invertedPrisms;
+    outScene.physicalYPlusHeightMm = usedHeightMm;
+    outScene.requestedYPlus = targetYPlus;
+    outScene.achievedYPlus = achievedYPlus;
+    outScene.yPlusClamped = wasClamped;
+
+    // Consistent 1-based tags matching faceLabels 1-to-1
+    outScene.surfaceTriangles.clear();
+    outScene.surfaceFaceIds.clear();
+    outScene.faceLabels.clear();
+    outScene.patches.clear();
+
+    outScene.faceLabels.push_back("Tag #1: Wall Base (BCWall)");
+    for (const auto& tri : baseGlobalTris) {
+        outScene.surfaceTriangles.push_back(tri);
         outScene.surfaceFaceIds.push_back(1);
     }
-    outScene.faceLabels = {"Tag #1: Prism Cap", "Tag #2: Wall Base"};
-    outScene.patches = {
-        {"duct_wall_base", CgnsBcKind::Wall, bl.baseTriangles, {}},
-        {"prism_cap", CgnsBcKind::Interface, bl.capTriangles, {}}
-    };
+    outScene.patches.push_back({"duct_wall_base", CgnsBcKind::Wall, std::move(baseGlobalTris), {}});
+
+    outScene.faceLabels.push_back("Tag #2: Prism Cap Interface");
+    for (const auto& tri : capGlobalTris) {
+        outScene.surfaceTriangles.push_back(tri);
+        outScene.surfaceFaceIds.push_back(2);
+    }
+    outScene.patches.push_back({"prism_cap", CgnsBcKind::Interface, std::move(capGlobalTris), {}});
+
+    int nextTag = 3;
+    for (auto& p : preservedPatches) {
+        outScene.faceLabels.push_back(
+            "Tag #" + std::to_string(nextTag) + ": " + p.name + " (" +
+            ShipBoundaryAssigner::bcKindDisplayName(p.kind) + ")");
+        for (const auto& tri : p.triangles) {
+            outScene.surfaceTriangles.push_back(tri);
+            outScene.surfaceFaceIds.push_back(nextTag);
+        }
+        outScene.patches.push_back(std::move(p));
+        ++nextTag;
+    }
+
+    if (!outScene.tets.empty())
+        outScene.qualityReport = MeshQualityAnalyzer::evaluateMesh(outScene.points, outScene.tets);
     populateSceneDiagnostics(outScene);
 
     std::ostringstream oss;
     oss << "BL Prisms (PENTA_6): " << bl.prisms.size() << " prisms (" << blParams.numLayers
-        << " layers, firstH=" << blParams.firstLayerHeight << " mm), y+=" << targetYPlus
-        << " (" << outScene.physicalYPlusHeightMm << " mm), inverted=" << bl.invertedPrisms;
+        << " layers, firstH=" << usedHeightMm << " mm), coreTets=" << outScene.tets.size()
+        << ", reqY+=" << targetYPlus << ", achY+=" << achievedYPlus
+        << ", inverted=" << bl.invertedPrisms;
+    if (wasClamped)
+        oss << " [WARNING: y1 clamped from " << unclampedHeightMm << " mm to " << usedHeightMm << " mm]";
     outScene.summaryText = oss.str();
     return true;
 }

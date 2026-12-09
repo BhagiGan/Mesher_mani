@@ -1,5 +1,6 @@
 #include <QtTest/QtTest>
 
+#include "core/BoundaryLayerMesher.h"
 #include "core/MeshingPipeline.h"
 #include "core/ModelBrowserModel.h"
 #include "core/ShipBoundaryAssigner.h"
@@ -26,6 +27,7 @@
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QTableWidget>
+#include <set>
 
 class UiQtTests : public QObject
 {
@@ -41,6 +43,7 @@ private slots:
     void mainWindowConstructsAndSwitchesSolverProfiles();
     void cadImportPreviewAndScaledStepMeshingSucceed();
     void d1DuctBoundaryPatchesInvariantToFaceOrderRotationTranslation();
+    void d2BoundaryLayerPreservesCoreCapsLabelsAndRejectsUntagged();
 };
 
 void UiQtTests::ribbonBarEmitsExpectedToolSignals()
@@ -307,6 +310,104 @@ void UiQtTests::d1DuctBoundaryPatchesInvariantToFaceOrderRotationTranslation()
     QCOMPARE(patchTrisByName(permutedPatches, "inlet"), baseInlet);
     QCOMPARE(patchTrisByName(permutedPatches, "outlet"), baseOutlet);
     QCOMPARE(patchTrisByName(permutedPatches, "duct_wall"), baseWall);
+}
+
+void UiQtTests::d2BoundaryLayerPreservesCoreCapsLabelsAndRejectsUntagged()
+{
+    QTemporaryDir tmpDir;
+    QVERIFY(tmpDir.isValid());
+    const QString ductStep = QDir(tmpDir.path()).filePath(QStringLiteral("mesher_mani_duct.step"));
+    std::string err;
+    QVERIFY2(MeshingPipeline::createDefaultDuctStep(ductStep.toStdString(), &err), err.c_str());
+
+    MeshSceneSnapshot tetScene;
+    QVERIFY2(MeshingPipeline::runCadToNetgen(ductStep.toStdString(), NetgenMeshSettings{}, tetScene, &err), err.c_str());
+
+    size_t origInletCount = 0, origOutletCount = 0;
+    for (const auto& p : tetScene.patches) {
+        if (p.kind == CgnsBcKind::Inflow)
+            origInletCount += p.triangles.size();
+        else if (p.kind == CgnsBcKind::Outflow)
+            origOutletCount += p.triangles.size();
+    }
+    QVERIFY(origInletCount > 0);
+    QVERIFY(origOutletCount > 0);
+
+    // 1. Check single-label surface with no explicit wall tag fails loudly (D2c)
+    MeshSceneSnapshot singleLabelScene;
+    singleLabelScene.points = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    singleLabelScene.surfaceTriangles = {{0, 1, 2}};
+    singleLabelScene.surfaceFaceIds = {1};
+    singleLabelScene.faceLabels = {"Tag #1: STL_Surface"};
+    MeshSceneSnapshot badOut;
+    QVERIFY(!MeshingPipeline::runBoundaryLayerPrismsWithSettings(
+        singleLabelScene, 1025.0, 5.0, 1.08e-3, 1.0, 1.0, 4, 1.2, badOut, &err));
+    QVERIFY(!err.empty());
+
+    // 2. Run BL extrusion with seawater defaults where y1 ~ 0.00466 mm < 0.02 mm clamp (D2a, b, d)
+    MeshSceneSnapshot blScene;
+    QVERIFY2(MeshingPipeline::runBoundaryLayerPrismsWithSettings(
+        tetScene, 1025.0, 5.0, 1.08e-3, 1.0, 1.0, 4, 1.2, blScene, &err), err.c_str());
+
+    // D2a: Core tets, inlet and outlet preserved + conformal interface at prism cap
+    QCOMPARE(blScene.tets.size(), tetScene.tets.size());
+    QVERIFY(!blScene.prisms.empty());
+    size_t blInletCount = 0, blOutletCount = 0;
+    std::vector<std::array<int, 3>> capPatchTris;
+    for (const auto& p : blScene.patches) {
+        if (p.kind == CgnsBcKind::Inflow)
+            blInletCount += p.triangles.size();
+        else if (p.kind == CgnsBcKind::Outflow)
+            blOutletCount += p.triangles.size();
+        else if (p.kind == CgnsBcKind::Interface)
+            capPatchTris = p.triangles;
+    }
+    QCOMPARE(blInletCount, origInletCount);
+    QCOMPARE(blOutletCount, origOutletCount);
+    QVERIFY(!capPatchTris.empty());
+
+    auto triKey = [](std::array<int, 3> t) {
+        std::sort(t.begin(), t.end());
+        return t;
+    };
+    std::set<std::array<int, 3>> tetFaceSet;
+    for (const auto& t : blScene.tets) {
+        tetFaceSet.insert(triKey({t[0], t[1], t[2]}));
+        tetFaceSet.insert(triKey({t[0], t[1], t[3]}));
+        tetFaceSet.insert(triKey({t[1], t[2], t[3]}));
+        tetFaceSet.insert(triKey({t[0], t[2], t[3]}));
+    }
+    for (const auto& ct : capPatchTris) {
+        QVERIFY(tetFaceSet.count(triKey(ct)) > 0);
+    }
+
+    // D2b: physicalYPlusHeightMm reports the actually used (clamped) height and warning
+    const double unclampedMm = BoundaryLayerMesher::computeFirstLayerHeight(1025.0, 5.0, 1.08e-3, 1.0, 1.0) * 1000.0;
+    const double expectedAch = 1.0 * (0.02 / unclampedMm);
+    QVERIFY(std::abs(blScene.physicalYPlusHeightMm - 0.02) < 1e-6);
+    QVERIFY(blScene.yPlusClamped);
+    QCOMPARE(blScene.requestedYPlus, 1.0);
+    QVERIFY(std::abs(blScene.achievedYPlus - expectedAch) < 1e-6);
+    QVERIFY(blScene.achievedYPlus > 3.0);
+    QCOMPARE(blScene.qualityReport.invertedCount, 0);
+    QVERIFY(blScene.summaryText.find("WARNING") != std::string::npos);
+
+    // Configurable limits disable clamping when lowered to 0.001 mm
+    MeshSceneSnapshot blUnclamped;
+    QVERIFY2(MeshingPipeline::runBoundaryLayerPrismsWithSettings(
+        tetScene, 1025.0, 5.0, 1.08e-3, 1.0, 1.0, 4, 1.2, blUnclamped, &err, 0.001, 5.0), err.c_str());
+    QVERIFY(!blUnclamped.yPlusClamped);
+    QVERIFY(blUnclamped.physicalYPlusHeightMm < 0.01);
+    QVERIFY(std::abs(blUnclamped.achievedYPlus - 1.0) < 1e-6);
+
+    // D2d: Every faceId maps consistently to faceLabels (1-based) and tags match patch roles
+    QCOMPARE(blScene.surfaceFaceIds.size(), blScene.surfaceTriangles.size());
+    QVERIFY(blScene.faceLabels.size() >= 4);
+    QVERIFY(blScene.faceLabels[0].find("Wall Base") != std::string::npos);
+    QVERIFY(blScene.faceLabels[1].find("Prism Cap") != std::string::npos);
+    for (int fid : blScene.surfaceFaceIds) {
+        QVERIFY(fid >= 1 && static_cast<size_t>(fid) <= blScene.faceLabels.size());
+    }
 }
 
 QTEST_MAIN(UiQtTests)
