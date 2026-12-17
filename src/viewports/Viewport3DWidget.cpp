@@ -216,7 +216,8 @@ Viewport3DWidget::Viewport3DWidget(Mode mode, const QString& title, QWidget* par
     , m_mode(mode)
     , m_title(title)
 {
-    setMinimumSize(280, 220);
+    setMinimumSize(180, 140);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     setMouseTracking(true);
     buildTruckAssembly();
     createFloatingToolbars();
@@ -741,12 +742,17 @@ void Viewport3DWidget::paintGL()
     rebuildMatrices();
 
     QPainter painter(this);
+    painter.setClipRect(rect());
     painter.setRenderHint(QPainter::Antialiasing, true);
 
     painter.beginNativePainting();
 
     const float dpr = static_cast<float>(devicePixelRatioF());
-    glViewport(0, 0, static_cast<int>(width() * dpr), static_cast<int>(height() * dpr));
+    const int fbW = std::max(1, static_cast<int>(width() * dpr));
+    const int fbH = std::max(1, static_cast<int>(height() * dpr));
+    glViewport(0, 0, fbW, fbH);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, fbW, fbH);
     glClearColor(0.078f, 0.106f, 0.149f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
@@ -865,6 +871,7 @@ void Viewport3DWidget::paintGL()
     }
 
     glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
     glLineWidth(1.0f);
     painter.endNativePainting();
 

@@ -25,6 +25,11 @@ struct HexMeshData
     std::vector<std::array<int, 4>> inletQuads;
     std::vector<std::array<int, 4>> outletQuads;
     std::vector<std::array<int, 4>> chtInterfaceQuads;
+    std::vector<std::array<int, 4>> fluidBottomQuads;
+    std::vector<std::array<int, 4>> fluidSideQuads;
+    std::vector<std::array<int, 4>> solidOuterQuads;
+    std::vector<std::array<int, 4>> solidSideQuads;
+    std::vector<std::array<int, 4>> solidEndQuads;
     int sharedInterfaceNodes = 0;
     int invertedHexes = 0;
 };

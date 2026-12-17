@@ -117,21 +117,47 @@ HexMeshData StructuredTfiMesher::generateConformalFluidSolidDuct(
         }
     }
 
-    // Boundary quads: fluid inlet (i=0), outlet (i=nx), and conformal CHT interface (k=nzFluid)
+    // Boundary quads: fluid inlet (i=0), outlet (i=nx), conformal CHT interface (k=nzFluid),
+    // fluid bottom/side duct walls, and solid outer/side/end walls (all outward normals).
     for (int k = 0; k < nzFluid; ++k) {
         for (int j = 0; j < ny; ++j) {
             out.inletQuads.push_back({nodeId(0, j, k), nodeId(0, j, k + 1), nodeId(0, j + 1, k + 1), nodeId(0, j + 1, k)});
             out.outletQuads.push_back({nodeId(nx, j, k), nodeId(nx, j + 1, k), nodeId(nx, j + 1, k + 1), nodeId(nx, j, k + 1)});
         }
     }
+    for (int k = nzFluid; k < nzTotal; ++k) {
+        for (int j = 0; j < ny; ++j) {
+            out.solidEndQuads.push_back({nodeId(0, j, k), nodeId(0, j, k + 1), nodeId(0, j + 1, k + 1), nodeId(0, j + 1, k)});
+            out.solidEndQuads.push_back({nodeId(nx, j, k), nodeId(nx, j + 1, k), nodeId(nx, j + 1, k + 1), nodeId(nx, j, k + 1)});
+        }
+    }
     for (int j = 0; j < ny; ++j) {
         for (int i = 0; i < nx; ++i) {
+            out.fluidBottomQuads.push_back({
+                nodeId(i, j, 0),
+                nodeId(i, j + 1, 0),
+                nodeId(i + 1, j + 1, 0),
+                nodeId(i + 1, j, 0)
+            });
             out.chtInterfaceQuads.push_back({
                 nodeId(i, j, nzFluid),
                 nodeId(i + 1, j, nzFluid),
                 nodeId(i + 1, j + 1, nzFluid),
                 nodeId(i, j + 1, nzFluid)
             });
+            out.solidOuterQuads.push_back({
+                nodeId(i, j, nzTotal),
+                nodeId(i + 1, j, nzTotal),
+                nodeId(i + 1, j + 1, nzTotal),
+                nodeId(i, j + 1, nzTotal)
+            });
+        }
+    }
+    for (int k = 0; k < nzTotal; ++k) {
+        auto& sideVec = (k < nzFluid) ? out.fluidSideQuads : out.solidSideQuads;
+        for (int i = 0; i < nx; ++i) {
+            sideVec.push_back({nodeId(i, 0, k), nodeId(i + 1, 0, k), nodeId(i + 1, 0, k + 1), nodeId(i, 0, k + 1)});
+            sideVec.push_back({nodeId(i, ny, k), nodeId(i, ny, k + 1), nodeId(i + 1, ny, k + 1), nodeId(i + 1, ny, k)});
         }
     }
 

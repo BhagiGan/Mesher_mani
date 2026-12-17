@@ -8,7 +8,8 @@
 XYPlotWidget::XYPlotWidget(QWidget* parent)
     : QWidget(parent)
 {
-    setMinimumSize(280, 180);
+    setMinimumSize(140, 100);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     populateDefaultCurves();
 }
 
@@ -74,6 +75,7 @@ double XYPlotWidget::sampleCurveAt(const CurveSeries& s, double timeMs) const
 void XYPlotWidget::paintEvent(QPaintEvent* /*event*/)
 {
     QPainter p(this);
+    p.setClipRect(rect());
     p.setRenderHint(QPainter::Antialiasing, true);
     p.fillRect(rect(), QColor("#111827"));
 

@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(ENABLE_MESH_SPIKE "Build OpenCASCADE/Netgen/Eigen3/CGNS CLI spike target" OFF)
+option(ENABLE_MESH_SPIKE "Build OpenCASCADE/Netgen/Eigen3/CGNS CLI spike target" ON)
 
 find_package(Qt6 6.5 REQUIRED COMPONENTS Core Widgets OpenGL OpenGLWidgets Test)
 

@@ -279,11 +279,15 @@ void MainWindow::buildCentralViewports(QWidget* centralHost)
 
     m_rightSplitter->addWidget(m_postViewport);
     m_rightSplitter->addWidget(m_xyPlot);
-    m_rightSplitter->setStretchFactor(0, 3);
-    m_rightSplitter->setStretchFactor(1, 2);
+    m_rightSplitter->setCollapsible(0, false);
+    m_rightSplitter->setCollapsible(1, false);
+    m_rightSplitter->setStretchFactor(0, 2);
+    m_rightSplitter->setStretchFactor(1, 1);
 
     m_mainSplitter->addWidget(m_preViewport);
     m_mainSplitter->addWidget(m_rightSplitter);
+    m_mainSplitter->setCollapsible(0, false);
+    m_mainSplitter->setCollapsible(1, false);
     m_mainSplitter->setStretchFactor(0, 3);
     m_mainSplitter->setStretchFactor(1, 2);
 

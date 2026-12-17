@@ -8,3 +8,7 @@ CMakeUserPresets.json
 
 # Embedded vcpkg clone (if kept inside repo folder)
 vcpkg/
+
+.qtcreator/
+*.vol
+*.cgns

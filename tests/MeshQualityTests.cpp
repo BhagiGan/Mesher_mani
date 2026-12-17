@@ -248,6 +248,140 @@ TEST(MeshQualityTests, StructuredTfiGeneratesConformalFluidSolidChtHexa8)
     EXPECT_EQ(hex.chtInterfaceQuads.front()[0], spec.nz * strideK);
 }
 
+TEST(MeshQualityTests, D3StructuredChtAllBoundaryPatchesOutwardNormalsAndRoundTrip)
+{
+    TfiBlockSpec spec;
+    spec.lengthX = 60.0;
+    spec.widthY = 20.0;
+    spec.zMin = 0.0;
+    spec.zMax = 10.0;
+    spec.outletScaleYZ = 0.8;
+    spec.nx = 4;
+    spec.ny = 3;
+    spec.nz = 3;
+    const int solidNz = 2;
+
+    const HexMeshData hex = StructuredTfiMesher::generateConformalFluidSolidDuct(spec, 3.0, solidNz);
+    EXPECT_EQ(hex.invertedHexes, 0);
+
+    // Check D3(a): inlet normals must point -X, outlet normals must point +X
+    auto quadNormal = [&](const std::array<int, 4>& q) {
+        const Eigen::Vector3d e1 = hex.points[static_cast<size_t>(q[1])] - hex.points[static_cast<size_t>(q[0])];
+        const Eigen::Vector3d e2 = hex.points[static_cast<size_t>(q[2])] - hex.points[static_cast<size_t>(q[0])];
+        return e1.cross(e2).normalized();
+    };
+    for (const auto& q : hex.inletQuads)
+        EXPECT_LT(quadNormal(q).x(), -0.99);
+    for (const auto& q : hex.outletQuads)
+        EXPECT_GT(quadNormal(q).x(), 0.99);
+
+    // Collect every face across fluidHexes + solidHexes
+    std::vector<std::array<int, 8>> allHexes = hex.fluidHexes;
+    allHexes.insert(allHexes.end(), hex.solidHexes.begin(), hex.solidHexes.end());
+    for (const auto& h : allHexes)
+        EXPECT_GT(StructuredTfiMesher::computeHexVolume(hex.points, h), 0.0);
+
+    auto canonicalQuad = [](std::array<int, 4> q) {
+        std::sort(q.begin(), q.end());
+        return q;
+    };
+    std::map<std::array<int, 4>, int> faceUseCount;
+    for (const auto& h : allHexes) {
+        const std::array<int, 4> faces[6] = {
+            {h[0], h[3], h[2], h[1]},
+            {h[4], h[5], h[6], h[7]},
+            {h[0], h[1], h[5], h[4]},
+            {h[1], h[2], h[6], h[5]},
+            {h[2], h[3], h[7], h[6]},
+            {h[3], h[0], h[4], h[7]}
+        };
+        for (const auto& f : faces)
+            ++faceUseCount[canonicalQuad(f)];
+    }
+
+    int exteriorCount = 0;
+    int interiorCount = 0;
+    for (const auto& kv : faceUseCount) {
+        if (kv.second == 1)
+            ++exteriorCount;
+        else if (kv.second == 2)
+            ++interiorCount;
+        else
+            FAIL() << "Face shared by unexpected cell count: " << kv.second;
+    }
+
+    const int nzTotal = spec.nz + solidNz;
+    const int expectedExt = 2 * (spec.nx * spec.ny + spec.ny * nzTotal + spec.nx * nzTotal);
+    const int expectedInt = 3 * spec.nx * spec.ny * nzTotal - expectedExt / 2;
+    EXPECT_EQ(exteriorCount, expectedExt);
+    EXPECT_EQ(interiorCount, expectedInt);
+
+    // Build cell-centroid lookup per canonical face so we can verify outward normal of every exterior quad
+    std::map<std::array<int, 4>, Eigen::Vector3d> extFaceHexCenter;
+    for (const auto& h : allHexes) {
+        Eigen::Vector3d hc = Eigen::Vector3d::Zero();
+        for (int vi : h)
+            hc += hex.points[static_cast<size_t>(vi)];
+        hc /= 8.0;
+        const std::array<int, 4> faces[6] = {
+            {h[0], h[3], h[2], h[1]},
+            {h[4], h[5], h[6], h[7]},
+            {h[0], h[1], h[5], h[4]},
+            {h[1], h[2], h[6], h[5]},
+            {h[2], h[3], h[7], h[6]},
+            {h[3], h[0], h[4], h[7]}
+        };
+        for (const auto& f : faces) {
+            const auto key = canonicalQuad(f);
+            if (faceUseCount[key] == 1)
+                extFaceHexCenter[key] = hc;
+        }
+    }
+
+    const std::vector<CgnsBoundaryPatch> exteriorPatches = {
+        {"inlet", CgnsBcKind::Inflow, {}, hex.inletQuads},
+        {"outlet", CgnsBcKind::Outflow, {}, hex.outletQuads},
+        {"fluid_bottom_wall", CgnsBcKind::Wall, {}, hex.fluidBottomQuads},
+        {"fluid_side_walls", CgnsBcKind::Wall, {}, hex.fluidSideQuads},
+        {"solid_outer_wall", CgnsBcKind::Wall, {}, hex.solidOuterQuads},
+        {"solid_side_walls", CgnsBcKind::Wall, {}, hex.solidSideQuads},
+        {"solid_end_walls", CgnsBcKind::Wall, {}, hex.solidEndQuads}
+    };
+
+    std::map<std::array<int, 4>, int> patchCoverCount;
+    for (const auto& patch : exteriorPatches) {
+        for (const auto& q : patch.quads) {
+            const auto key = canonicalQuad(q);
+            ASSERT_EQ(faceUseCount[key], 1) << "Non-exterior face in patch " << patch.name;
+            ++patchCoverCount[key];
+            const Eigen::Vector3d qc = 0.25 * (
+                hex.points[static_cast<size_t>(q[0])] + hex.points[static_cast<size_t>(q[1])] +
+                hex.points[static_cast<size_t>(q[2])] + hex.points[static_cast<size_t>(q[3])]);
+            const Eigen::Vector3d outVec = qc - extFaceHexCenter[key];
+            EXPECT_GT(quadNormal(q).dot(outVec), 0.0) << "Inward normal in patch " << patch.name;
+        }
+    }
+
+    EXPECT_EQ(patchCoverCount.size(), static_cast<size_t>(expectedExt));
+    for (const auto& kv : patchCoverCount)
+        EXPECT_EQ(kv.second, 1);
+
+    // Export then re-read CGNS round-trip preserving all hexes and boundary patches
+    CgnsMixedVolumeData vol;
+    vol.hexes = allHexes;
+    const std::filesystem::path cgnsPath = std::filesystem::temp_directory_path() / "mesher_mani_d3_cht.cgns";
+    std::string err;
+    ASSERT_TRUE(CgnsExporter::exportMixedMesh(
+        cgnsPath.string(), "BaseCHT", "ZoneCHT", hex.points, vol, exteriorPatches, &err)) << err;
+
+    ImportedMeshData reimported;
+    ASSERT_TRUE(MeshImporter::importFile(cgnsPath.string(), reimported, &err)) << err;
+    EXPECT_EQ(reimported.points.size(), hex.points.size());
+    EXPECT_EQ(reimported.hexes.size(), allHexes.size());
+    EXPECT_EQ(reimported.patches.size(), exteriorPatches.size());
+    std::filesystem::remove(cgnsPath);
+}
+
 TEST(MeshQualityTests, Mesh1DBarQualityAndCgnsExport)
 {
     const std::vector<Eigen::Vector3d> pts = {

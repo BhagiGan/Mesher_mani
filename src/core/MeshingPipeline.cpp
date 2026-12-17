@@ -1590,20 +1590,30 @@ bool MeshingPipeline::runStructuredTfiCht(
     outScene.sharedChtNodes = cht.sharedInterfaceNodes;
     outScene.invertedPrismsOrHexes = cht.invertedHexes;
 
-    appendQuadPatchAsTris(cht.inletQuads, 1, outScene.surfaceTriangles, outScene.surfaceFaceIds);
-    appendQuadPatchAsTris(cht.outletQuads, 2, outScene.surfaceTriangles, outScene.surfaceFaceIds);
-    appendQuadPatchAsTris(cht.chtInterfaceQuads, 3, outScene.surfaceTriangles, outScene.surfaceFaceIds);
+    auto addPatch = [&](const std::string& name,
+                        CgnsBcKind kind,
+                        const std::string& labelDesc,
+                        const std::vector<std::array<int, 4>>& quads) {
+        if (quads.empty())
+            return;
+        const int tag = static_cast<int>(outScene.faceLabels.size()) + 1;
+        outScene.faceLabels.push_back("Tag #" + std::to_string(tag) + ": " + labelDesc);
+        appendQuadPatchAsTris(quads, tag, outScene.surfaceTriangles, outScene.surfaceFaceIds);
+        for (const auto& q : quads) {
+            outScene.surfaceQuads.push_back(q);
+            outScene.surfaceQuadFaceIds.push_back(tag);
+        }
+        outScene.patches.push_back({name, kind, {}, quads});
+    };
 
-    outScene.faceLabels = {
-        "Tag #1: Fluid Inlet (QUAD_4)",
-        "Tag #2: Fluid Outlet (QUAD_4)",
-        "Tag #3: Conformal CHT Interface"
-    };
-    outScene.patches = {
-        {"inlet", CgnsBcKind::Inflow, {}, cht.inletQuads},
-        {"outlet", CgnsBcKind::Outflow, {}, cht.outletQuads},
-        {"cht_interface", CgnsBcKind::Interface, {}, cht.chtInterfaceQuads}
-    };
+    addPatch("inlet", CgnsBcKind::Inflow, "Fluid Inlet (QUAD_4)", cht.inletQuads);
+    addPatch("outlet", CgnsBcKind::Outflow, "Fluid Outlet (QUAD_4)", cht.outletQuads);
+    addPatch("cht_interface", CgnsBcKind::Interface, "Conformal CHT Interface", cht.chtInterfaceQuads);
+    addPatch("fluid_bottom_wall", CgnsBcKind::Wall, "Fluid Bottom Wall (QUAD_4)", cht.fluidBottomQuads);
+    addPatch("fluid_side_walls", CgnsBcKind::Wall, "Fluid Side Walls (QUAD_4)", cht.fluidSideQuads);
+    addPatch("solid_outer_wall", CgnsBcKind::Wall, "Solid Outer Wall (QUAD_4)", cht.solidOuterQuads);
+    addPatch("solid_side_walls", CgnsBcKind::Wall, "Solid Side Walls (QUAD_4)", cht.solidSideQuads);
+    addPatch("solid_end_walls", CgnsBcKind::Wall, "Solid End Walls (QUAD_4)", cht.solidEndQuads);
 
     std::ostringstream oss;
     oss << "Structured TFI CHT: " << cht.fluidHexes.size() << " fluid + "
